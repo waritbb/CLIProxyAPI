@@ -23,7 +23,7 @@ func TestQuotaWatchManagerPanicPropagates(t *testing.T) {
 	m.RegisterExecutor(quotaWatchTestExecutor{schedulerProviderTestExecutor: schedulerProviderTestExecutor{provider: "claude"}, probe: func(context.Context, *Auth) (QuotaProbe, error) {
 		return quotaWatchClearProbe(), nil
 	}})
-	m.hook = quotaWatchPanickingHook{}
+	m.hook = &hookChain{primary: quotaWatchPanickingHook{}}
 	now := time.Now()
 	w := newTestQuotaWatch(m, &now)
 	defer func() {
@@ -57,7 +57,7 @@ func TestQuotaWatchRefusedObservationPreservesSnapshot(t *testing.T) {
 		return p, nil
 	}})
 	updateHook := &savedFieldsHook{}
-	m.hook = updateHook
+	m.hook = &hookChain{primary: updateHook}
 	now := time.Now()
 	w := newTestQuotaWatch(m, &now)
 	w.sweep(context.Background())

@@ -165,13 +165,19 @@ func TestGoQuotaCredentialRefreshAndVerifyRows(t *testing.T) {
 	endpoint := "/v8/management/credentials"
 	query := "?name=" + url.QueryEscape(auth.ID) + "&auth_index=" + url.QueryEscape(auth.EnsureIndex())
 
-	for _, tc := range []struct{ action, field string }{
-		{action: "refresh", field: "auth"},
-		{action: "verify", field: "credential"},
+	// API-key credentials cannot refresh; the refusal must still not echo the key.
+	refresh := httptest.NewRecorder()
+	router.ServeHTTP(refresh, httptest.NewRequest(http.MethodPost, endpoint+"/refresh"+query, nil))
+	if refresh.Code == http.StatusOK || strings.Contains(refresh.Body.String(), goQuotaBearerA) {
+		t.Fatalf("refresh status = %d, want a refusal that does not leak the key", refresh.Code)
+	}
+
+	for _, tc := range []struct{ action, field, query string }{
+		{action: "verify", field: "credential", query: "&model=glm-5.3"},
 	} {
 		t.Run(tc.action, func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, endpoint+"/"+tc.action+query, nil))
+			router.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, endpoint+"/"+tc.action+query+tc.query, nil))
 			if rec.Code != http.StatusOK {
 				t.Fatalf("%s status = %d, want 200", tc.action, rec.Code)
 			}

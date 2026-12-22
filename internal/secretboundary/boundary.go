@@ -430,6 +430,8 @@ var publicAuthFields = map[string]bool{
 	"chatgpt_subscription_active_until": true, "chatgptSubscriptionActiveUntil": true,
 	"subscription_active_until": true, "subscriptionActiveUntil": true,
 	"domain": true, "sub": true, "subject": true, "user_id": true, "userId": true,
+	// Cached model discovery: model IDs, endpoint and fingerprint hashes, no credentials.
+	"antigravity_capability_hints": true,
 }
 
 func (c candidates) auth(auth map[string]any) {
@@ -469,7 +471,7 @@ func (c candidates) auth(auth map[string]any) {
 			case string, bool, float64, int, int64, nil:
 				continue
 			}
-			if key == "exclude_models" || key == "excluded_models" || key == "excluded-models" {
+			if key == "exclude_models" || key == "excluded_models" || key == "excluded-models" || key == "antigravity_capability_hints" {
 				continue
 			}
 		}

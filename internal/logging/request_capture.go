@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 )
 
@@ -21,16 +23,20 @@ const (
 	MaxDeferredAPIResponseBodyBytes = 64 << 10 // 64 KiB
 	// MaxDeferredAPIResponseHeaderBytes bounds cloned response headers per upstream attempt.
 	MaxDeferredAPIResponseHeaderBytes = 16 << 10 // 16 KiB
-	// MaxDeferredAPIResponseErrorBytes bounds each recorded upstream error string.
-	MaxDeferredAPIResponseErrorBytes = 16 << 10 // 16 KiB
 	// MaxTotalDeferredAPIResponseBodyBytes bounds total deferred upstream response payload
-	// (body chunks, headers, and error strings) across retries for a single HTTP request.
+	// (body chunks and headers) across retries for a single HTTP request.
 	MaxTotalDeferredAPIResponseBodyBytes = 512 << 10 // 512 KiB
 	// MaxDeferredAPIResponseAttempts bounds the number of upstream response attempt slots retained per HTTP request.
 	MaxDeferredAPIResponseAttempts = 16
-	maxDeferredErrorsPerAttempt    = 8
 	maxDeferredHeaderEntries       = 64
+	maxResponseDiagnostics         = 32
 )
+
+// responseDiagnostic carries log-only details through the existing logger error channel.
+// It must not affect HTTP status selection or be rendered as an upstream error response.
+type responseDiagnostic string
+
+func (e responseDiagnostic) Error() string { return string(e) }
 
 type deferredAPIRequestCaptureDisabledKey struct{}
 type deferredAPICaptureKey struct{}
@@ -63,8 +69,8 @@ func DeferredAPIRequestCaptureDisabled(ctx context.Context) bool {
 type DeferredAPIResponse interface {
 	// HasPayload reports whether any upstream response metadata, body, or error was captured.
 	HasPayload() bool
-	// RenderAPIResponse returns the formatted "=== API RESPONSE n ===" attempt
-	// sections, or nil when no upstream response details were captured.
+	// RenderAPIResponse returns upstream attempt sections only, or nil when no
+	// upstream response details were captured. Local errors are reported elsewhere.
 	RenderAPIResponse() []byte
 }
 
@@ -126,8 +132,7 @@ type deferredResponseAttempt struct {
 	bodyHasContent   bool
 	prevWasSSEEvent  bool
 	bodyTruncated    bool
-	errors           []string
-	errorsTruncated  bool
+	hasError         bool
 	requestBodyBytes int
 }
 
@@ -138,21 +143,53 @@ func (a *deferredResponseAttempt) markCapturedAt() {
 }
 
 func (a *deferredResponseAttempt) hasContent() bool {
-	return a.status > 0 || a.headersRecorded || a.headersTruncated || a.bodyHasContent || a.bodyTruncated || len(a.errors) > 0 || a.errorsTruncated
+	return a.status > 0 || a.headersRecorded || a.headersTruncated || a.bodyHasContent || a.bodyTruncated || a.hasError
+}
+
+type deferredAPIRequestItem struct {
+	build    DeferredAPIRequest
+	renderer DeferredAPIRequestRenderer
+}
+
+func (i deferredAPIRequestItem) isValid() bool {
+	return i.renderer != nil || i.build != nil
+}
+
+func (i deferredAPIRequestItem) asCallback() DeferredAPIRequest {
+	if i.build != nil {
+		return i.build
+	}
+	if i.renderer != nil {
+		return i.renderer.Render
+	}
+	return nil
+}
+
+func (i deferredAPIRequestItem) render() []byte {
+	if i.renderer != nil {
+		return i.renderer.Render()
+	}
+	if i.build != nil {
+		return i.build()
+	}
+	return nil
 }
 
 // DeferredAPICapture retains bounded upstream request and response details for
-// a single HTTP request while full request logging is disabled. All operations
-// are synchronized and become no-ops after Close so asynchronous stream workers
+// a single HTTP request while full request logging is disabled. Full logging also
+// uses this holder for bounded local diagnostics. All operations are synchronized
+// and become no-ops after Close so asynchronous stream workers
 // cannot race with Finalize or leak into a reused Gin context.
 type DeferredAPICapture struct {
-	mu              sync.Mutex
-	requests        []DeferredAPIRequest
-	requestBytes    int
-	attempts        []*deferredResponseAttempt
-	omittedAttempts int
-	responseBytes   int
-	closed          bool
+	mu                   sync.Mutex
+	requests             []deferredAPIRequestItem
+	requestBytes         int
+	attempts             []*deferredResponseAttempt
+	omittedAttempts      int
+	responseBytes        int
+	diagnostics          []string
+	diagnosticsTruncated bool
+	closed               bool
 }
 
 // NewDeferredAPICapture constructs a fresh request-scoped DeferredAPICapture.
@@ -173,6 +210,8 @@ func (c *DeferredAPICapture) Close() {
 	c.attempts = nil
 	c.omittedAttempts = 0
 	c.responseBytes = 0
+	c.diagnostics = nil
+	c.diagnosticsTruncated = false
 }
 
 // IsClosed reports whether Close has been called.
@@ -188,7 +227,25 @@ func (c *DeferredAPICapture) IsClosed() bool {
 // RecordRequest stores a deferred upstream request builder within MaxDeferredAPIRequestBodyBytes
 // and opens the paired upstream response attempt slot.
 func (c *DeferredAPICapture) RecordRequest(body []byte, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequest) (DeferredAPIRequest, int, bool) {
-	return c.recordRequest(body, false, build)
+	if build == nil {
+		return nil, 0, false
+	}
+	item, bytesUsed, _, ok := c.recordRequestItemWithReplace(body, false, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem {
+		return deferredAPIRequestItem{build: build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)}
+	})
+	return item.asCallback(), bytesUsed, ok
+}
+
+// RecordRequestRenderer stores a streamable deferred upstream request renderer within
+// MaxDeferredAPIRequestBodyBytes and opens the paired upstream response attempt slot.
+func (c *DeferredAPICapture) RecordRequestRenderer(body []byte, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequestRenderer) (DeferredAPIRequest, int, bool) {
+	if build == nil {
+		return nil, 0, false
+	}
+	item, bytesUsed, _, ok := c.recordRequestItemWithReplace(body, false, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem {
+		return deferredAPIRequestItem{renderer: build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)}
+	})
+	return item.asCallback(), bytesUsed, ok
 }
 
 // RecordOrReplacePendingRequest replaces the trailing request builder when its paired
@@ -196,23 +253,35 @@ func (c *DeferredAPICapture) RecordRequest(body []byte, build func(index int, ca
 // request is immediately rejected during its HTTP upgrade handshake), or appends a new
 // request attempt otherwise.
 func (c *DeferredAPICapture) RecordOrReplacePendingRequest(body []byte, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequest) (DeferredAPIRequest, int, bool, bool) {
-	fn, bytesUsed, replaced, ok := c.recordRequestWithReplace(body, true, build)
-	return fn, bytesUsed, replaced, ok
-}
-
-func (c *DeferredAPICapture) recordRequest(body []byte, replacePending bool, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequest) (DeferredAPIRequest, int, bool) {
-	fn, bytesUsed, _, ok := c.recordRequestWithReplace(body, replacePending, build)
-	return fn, bytesUsed, ok
-}
-
-func (c *DeferredAPICapture) recordRequestWithReplace(body []byte, replacePending bool, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequest) (DeferredAPIRequest, int, bool, bool) {
-	if c == nil || build == nil {
+	if build == nil {
 		return nil, 0, false, false
+	}
+	item, bytesUsed, replaced, ok := c.recordRequestItemWithReplace(body, true, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem {
+		return deferredAPIRequestItem{build: build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)}
+	})
+	return item.asCallback(), bytesUsed, replaced, ok
+}
+
+// RecordOrReplacePendingRequestRenderer replaces the trailing request renderer when its paired
+// response attempt has recorded no response details yet, or appends a new request attempt otherwise.
+func (c *DeferredAPICapture) RecordOrReplacePendingRequestRenderer(body []byte, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) DeferredAPIRequestRenderer) (DeferredAPIRequest, int, bool, bool) {
+	if build == nil {
+		return nil, 0, false, false
+	}
+	item, bytesUsed, replaced, ok := c.recordRequestItemWithReplace(body, true, func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem {
+		return deferredAPIRequestItem{renderer: build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)}
+	})
+	return item.asCallback(), bytesUsed, replaced, ok
+}
+
+func (c *DeferredAPICapture) recordRequestItemWithReplace(body []byte, replacePending bool, build func(index int, capturedAt time.Time, capturedBody []byte, bodyEmpty, bodyTruncated bool) deferredAPIRequestItem) (deferredAPIRequestItem, int, bool, bool) {
+	if c == nil || build == nil {
+		return deferredAPIRequestItem{}, 0, false, false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed {
-		return nil, 0, false, false
+		return deferredAPIRequestItem{}, 0, false, false
 	}
 	if replacePending && c.omittedAttempts == 0 && len(c.attempts) > 0 && len(c.requests) == len(c.attempts) {
 		lastAttempt := c.attempts[len(c.attempts)-1]
@@ -235,15 +304,15 @@ func (c *DeferredAPICapture) recordRequestWithReplace(body []byte, replacePendin
 			bodyTruncated := captureLength < len(body)
 			c.requestBytes += captureLength
 			lastAttempt.requestBodyBytes = captureLength
-			fn := build(lastAttempt.index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
-			c.requests[len(c.requests)-1] = fn
-			return fn, c.requestBytes, true, true
+			item := build(lastAttempt.index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
+			c.requests[len(c.requests)-1] = item
+			return item, c.requestBytes, true, true
 		}
 	}
 	index := len(c.requests) + 1
 	if len(c.requests) >= MaxDeferredAPIResponseAttempts {
 		c.startAttemptLocked(index, 0)
-		return nil, c.requestBytes, false, false
+		return deferredAPIRequestItem{}, c.requestBytes, false, false
 	}
 	capturedAt := time.Now()
 	remaining := MaxDeferredAPIRequestBodyBytes - c.requestBytes
@@ -258,10 +327,10 @@ func (c *DeferredAPICapture) recordRequestWithReplace(body []byte, replacePendin
 	bodyEmpty := len(body) == 0
 	bodyTruncated := captureLength < len(body)
 	c.requestBytes += captureLength
-	fn := build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
-	c.requests = append(c.requests, fn)
+	item := build(index, capturedAt, capturedBody, bodyEmpty, bodyTruncated)
+	c.requests = append(c.requests, item)
 	c.startAttemptLocked(index, captureLength)
-	return fn, c.requestBytes, false, true
+	return item, c.requestBytes, false, true
 }
 
 // HasRequests reports whether any deferred upstream requests were captured.
@@ -280,24 +349,136 @@ func (c *DeferredAPICapture) RenderAPIRequests() []byte {
 		return nil
 	}
 	c.mu.Lock()
-	requests := append([]DeferredAPIRequest(nil), c.requests...)
+	requests := append([]deferredAPIRequestItem(nil), c.requests...)
 	omitted := c.omittedAttempts
 	closed := c.closed
 	c.mu.Unlock()
 	if closed || len(requests) == 0 {
 		return nil
 	}
-	var body bytes.Buffer
-	for _, buildRequest := range requests {
-		if buildRequest == nil {
+	return renderDeferredAPIRequests(requests, omitted)
+}
+
+// APIRequestsWriter returns an io.WriterTo snapshot that streams all captured upstream
+// request sections without allocating intermediate per-attempt or concatenated buffers.
+func (c *DeferredAPICapture) APIRequestsWriter() io.WriterTo {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	requests := append([]deferredAPIRequestItem(nil), c.requests...)
+	omitted := c.omittedAttempts
+	closed := c.closed
+	c.mu.Unlock()
+	if closed || len(requests) == 0 {
+		return nil
+	}
+	hasWritable := omitted > 0
+	for _, item := range requests {
+		if item.isValid() {
+			hasWritable = true
+			break
+		}
+	}
+	if !hasWritable {
+		return nil
+	}
+	return &deferredAPIRequestsWriter{
+		requests: requests,
+		omitted:  omitted,
+	}
+}
+
+// WriteAPIRequestsTo streams all captured upstream request sections directly to w.
+func (c *DeferredAPICapture) WriteAPIRequestsTo(w io.Writer) (int64, error) {
+	writer := c.APIRequestsWriter()
+	if writer == nil || w == nil {
+		return 0, nil
+	}
+	return writer.WriteTo(w)
+}
+
+type deferredAPIRequestsWriter struct {
+	requests []deferredAPIRequestItem
+	omitted  int
+}
+
+func (d *deferredAPIRequestsWriter) WriteTo(w io.Writer) (int64, error) {
+	if d == nil || w == nil {
+		return 0, nil
+	}
+	var total int64
+	for _, item := range d.requests {
+		if item.renderer != nil {
+			n, errWrite := item.renderer.WriteTo(w)
+			total += n
+			if errWrite != nil {
+				return total, errWrite
+			}
 			continue
 		}
-		body.Write(buildRequest())
+		if item.build == nil {
+			continue
+		}
+		chunk := item.build()
+		if len(chunk) == 0 {
+			continue
+		}
+		n, errWrite := w.Write(chunk)
+		total += int64(n)
+		if errWrite != nil {
+			return total, errWrite
+		}
 	}
+	if d.omitted > 0 {
+		n, errWrite := io.WriteString(w, fmt.Sprintf("[API REQUEST ATTEMPTS TRUNCATED: omitted %d additional attempt(s)]\n\n", d.omitted))
+		total += int64(n)
+		if errWrite != nil {
+			return total, errWrite
+		}
+	}
+	return total, nil
+}
+
+func renderDeferredAPIRequests(requests []deferredAPIRequestItem, omitted int) []byte {
+	if len(requests) == 1 && omitted == 0 {
+		if !requests[0].isValid() {
+			return nil
+		}
+		return requests[0].render()
+	}
+	chunks := make([][]byte, 0, len(requests))
+	totalLen := 0
+	for _, item := range requests {
+		if !item.isValid() {
+			continue
+		}
+		chunk := item.render()
+		if len(chunk) == 0 {
+			continue
+		}
+		chunks = append(chunks, chunk)
+		totalLen += len(chunk)
+	}
+	if len(chunks) == 1 && omitted == 0 {
+		return chunks[0]
+	}
+	var omittedMarker string
 	if omitted > 0 {
-		body.WriteString(fmt.Sprintf("[API REQUEST ATTEMPTS TRUNCATED: omitted %d additional attempt(s)]\n\n", omitted))
+		omittedMarker = fmt.Sprintf("[API REQUEST ATTEMPTS TRUNCATED: omitted %d additional attempt(s)]\n\n", omitted)
+		totalLen += len(omittedMarker)
 	}
-	return body.Bytes()
+	if totalLen == 0 {
+		return nil
+	}
+	out := make([]byte, 0, totalLen)
+	for _, chunk := range chunks {
+		out = append(out, chunk...)
+	}
+	if omittedMarker != "" {
+		out = append(out, omittedMarker...)
+	}
+	return out
 }
 
 func (c *DeferredAPICapture) startAttemptLocked(index int, requestBodyBytes int) {
@@ -357,13 +538,10 @@ func (c *DeferredAPICapture) RecordResponseMetadata(status int, headers http.Hea
 	}
 }
 
-// RecordResponseError appends a bounded transport or stream error to the latest attempt.
+// RecordResponseError marks the latest attempt as failed and retains bounded local
+// diagnostics separately from upstream response data.
 func (c *DeferredAPICapture) RecordResponseError(err error) {
 	if c == nil || err == nil {
-		return
-	}
-	raw := strings.TrimSpace(err.Error())
-	if raw == "" {
 		return
 	}
 	c.mu.Lock()
@@ -371,30 +549,38 @@ func (c *DeferredAPICapture) RecordResponseError(err error) {
 	if c.closed {
 		return
 	}
-	attempt := c.latestAttemptLocked()
-	if attempt == nil {
+	if attempt := c.latestAttemptLocked(); attempt != nil {
+		attempt.markCapturedAt()
+		attempt.hasError = true
+	}
+	if len(c.diagnostics) >= maxResponseDiagnostics {
+		c.diagnosticsTruncated = true
 		return
 	}
-	attempt.markCapturedAt()
-	if len(attempt.errors) >= maxDeferredErrorsPerAttempt {
-		attempt.errorsTruncated = true
-		return
+	if diagnostic := SafeDiagnosticForLog(err.Error()); diagnostic != "" {
+		c.diagnostics = append(c.diagnostics, strings.Clone(diagnostic))
 	}
-	budget := min(MaxDeferredAPIResponseErrorBytes, MaxTotalDeferredAPIResponseBodyBytes-c.responseBytes)
-	if budget <= 0 {
-		attempt.errorsTruncated = true
-		return
+}
+
+// ResponseDiagnostics snapshots local errors for the downstream RESPONSE log section.
+// Callers must add these only after deciding the response status and logging policy.
+func (c *DeferredAPICapture) ResponseDiagnostics() []*interfaces.ErrorMessage {
+	if c == nil {
+		return nil
 	}
-	if len(raw) > budget {
-		cut := truncateUTF8Boundary(raw, budget)
-		cloned := strings.Clone(raw[:cut])
-		c.responseBytes += cut
-		attempt.errors = append(attempt.errors, fmt.Sprintf("%s [API RESPONSE ERROR TRUNCATED: captured first %d bytes]", cloned, cut))
-		return
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil
 	}
-	cloned := strings.Clone(raw)
-	c.responseBytes += len(cloned)
-	attempt.errors = append(attempt.errors, cloned)
+	var diagnostics []*interfaces.ErrorMessage
+	for _, message := range c.diagnostics {
+		diagnostics = append(diagnostics, &interfaces.ErrorMessage{Error: responseDiagnostic(message)})
+	}
+	if c.diagnosticsTruncated {
+		diagnostics = append(diagnostics, &interfaces.ErrorMessage{Error: responseDiagnostic("[LOCAL ERRORS TRUNCATED]")})
+	}
+	return diagnostics
 }
 
 // AppendResponseChunk appends a bounded response chunk to the latest attempt.
@@ -491,7 +677,7 @@ func (c *DeferredAPICapture) RenderAPIResponse() []byte {
 	}
 	var builder strings.Builder
 	for _, attempt := range c.attempts {
-		if attempt == nil || !attempt.hasContent() {
+		if attempt == nil || !(attempt.status > 0 || attempt.headersRecorded || attempt.headersTruncated || attempt.bodyHasContent || attempt.bodyTruncated) {
 			continue
 		}
 		if builder.Len() > 0 {
@@ -523,21 +709,6 @@ func (c *DeferredAPICapture) RenderAPIResponse() []byte {
 			if len(attempt.body) == 0 || attempt.body[len(attempt.body)-1] != '\n' || attempt.bodyTruncated {
 				builder.WriteByte('\n')
 			}
-			if len(attempt.errors) > 0 || attempt.errorsTruncated {
-				builder.WriteByte('\n')
-			}
-		}
-		for i, errText := range attempt.errors {
-			if i > 0 {
-				builder.WriteByte('\n')
-			}
-			builder.WriteString(fmt.Sprintf("Error: %s\n", errText))
-		}
-		if attempt.errorsTruncated {
-			if len(attempt.errors) > 0 {
-				builder.WriteByte('\n')
-			}
-			builder.WriteString("[API RESPONSE ERRORS TRUNCATED]\n")
 		}
 	}
 	if c.omittedAttempts > 0 && builder.Len() > 0 {

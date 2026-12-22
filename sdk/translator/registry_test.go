@@ -63,6 +63,37 @@ func hasCall(calls []string, want string) bool {
 	return false
 }
 
+func TestPrivateRegistryUsesLiveDefaultHooks(t *testing.T) {
+	local := NewRegistryWithDefaultPluginHooks()
+	const from, to Format = "local-client", "local-upstream"
+	local.Register(from, to, func(_ string, _ []byte, _ bool) ([]byte, error) { return []byte(`{"native":true}`), nil }, ResponseTransform{})
+	if Default().HasRequestTransformer(from, to) {
+		t.Fatal("private registration reached default registry")
+	}
+	previous := Default().hooks
+	t.Cleanup(func() { SetPluginHooks(previous) })
+	for _, label := range []string{"first", "reloaded"} {
+		hooks := &fakePluginHooks{normalizeRequest: func(body []byte) []byte {
+			if !ojson.GetBytesNoCopy(body, "native").Bool() {
+				t.Fatal("hook ran before native translation")
+			}
+			return []byte(label)
+		}, requestTranslateBody: []byte("plugin fallback"), requestTranslateOK: true}
+		SetPluginHooks(hooks)
+		if !local.HasPluginHooks() || string(local.TranslateRequest(from, to, "m", nil, false)) != label || hasCall(hooks.calls, "translate-request") {
+			t.Fatal("private route did not use current normalizer after native translation")
+		}
+		hooks.normalizeRequest = nil
+		if string(TranslateRequest(from, to, "m", []byte("{}"), false)) != "plugin fallback" {
+			t.Fatal("private route displaced default plugin translator")
+		}
+	}
+	SetPluginHooks(nil)
+	if local.HasPluginHooks() || !ojson.GetBytesNoCopy(local.TranslateRequest(from, to, "m", nil, false), "native").Bool() {
+		t.Fatal("unloading hooks affected the private route")
+	}
+}
+
 func TestHasPluginHooks(t *testing.T) {
 	registry := NewRegistry()
 	if registry.HasPluginHooks() {
@@ -548,5 +579,24 @@ func TestApplyPatchRegistryNativeNilDoesNotInvokeRecovery(t *testing.T) {
 	}
 	if r.TranslateNonStream(context.Background(), FormatOpenAIResponse, FormatOpenAI, "m", nil, nil, []byte(`{"RAW_SECRET":true}`), &param) != nil {
 		t.Fatal("native nonstream nil became raw success")
+	}
+}
+
+func TestModelOnlyStreamRequiresOptInAndNoHooks(t *testing.T) {
+	r := NewRegistry()
+	from, to := FormatOpenAIResponse, FormatCodex
+	transform := ResponseTransform{Stream: func(_ context.Context, _ string, _, _, event []byte, _ *any) [][]byte { return [][]byte{event} }}
+	r.RegisterModelOnlyStream(from, to, nil, transform)
+	if r.ModelOnlyStream(to, from) == nil {
+		t.Fatal("missing model-only transform")
+	}
+	r.SetPluginHooks(&fakePluginHooks{})
+	if r.ModelOnlyStream(to, from) != nil {
+		t.Fatal("plugin hooks require full request bodies")
+	}
+	r.SetPluginHooks(nil)
+	r.Register(from, to, nil, transform)
+	if r.ModelOnlyStream(to, from) != nil {
+		t.Fatal("a replacement transform inherited the previous opt-in")
 	}
 }

@@ -33,6 +33,8 @@ claude-api-key:
     base-url: https://float.invalid
   - api-key: TRUE
     base-url: https://boolean.invalid
+server:
+  server-id: 2f1b8c4e-6a3d-4e57-9b0a-7c5d1e9f3a21
 `, authDir))
 	if err := os.WriteFile(path, baseline, 0600); err != nil {
 		t.Fatal(err)

@@ -198,6 +198,9 @@ func (s *Server) registerManagementRoutes() {
 		mgmt.GET("/get-auth-status", s.mgmt.GetAuthStatus)
 		mgmt.DELETE("/oauth-session", s.mgmt.CancelAuthSession)
 	}
+	if s.pluginHost != nil {
+		s.pluginHost.UpdateReservedManagementRoutes(s.registeredManagementRouteKeys())
+	}
 }
 
 func (s *Server) managementGroup(prefix string) *gin.RouterGroup {

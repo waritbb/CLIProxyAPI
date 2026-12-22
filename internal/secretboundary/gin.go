@@ -320,7 +320,8 @@ func redactResponse(buffer *capture, idx *index, prepare func(*yaml.Node) bool) 
 		return transformJSON(data, convert)
 	case isYAML(media):
 		return transformYAMLNodes(data, convert, true, prepare, nil)
-	case media == "text/plain" || media == "text/html":
+	// Plugin management routes may return untyped bodies; redact them as text.
+	case media == "" || media == "text/plain" || media == "text/html":
 		return []byte(idx.redact(string(data))), nil
 	default:
 		return nil, errors.New("unsupported management response content type")
